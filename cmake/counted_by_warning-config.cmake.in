@@ -1,0 +1,47 @@
+# Package configuration for the counted_by_warning GCC plugin.
+#
+# Found via:
+#   find_package(counted_by_warning REQUIRED)
+#
+# Provides:
+#   counted_by_warning::plugin   INTERFACE target adding -fplugin=<so> to
+#                                the compile line of anything linking it
+#   counted_by_warning_enable()  helper function (CountedByWarning.cmake)
+#   counted_by_warning_PLUGIN    absolute path to the installed plugin
+#
+# The plugin requires a GCC >= 16 compiler and must have been built against
+# the same GCC source/build tree it is loaded into.
+
+@PACKAGE_INIT@
+
+# Locate the installed plugin relative to this config file.  Both live under
+# the install prefix (this file: <prefix>/<libdir>/cmake/counted_by_warning/,
+# the plugin: <prefix>/<libdir>/), so computing the path relatively survives
+# relocation and DESTDIR-style staged installs.
+set(_cbw_libdir "@CBW_LIB_INSTALL_DIR@")
+if(IS_ABSOLUTE "${_cbw_libdir}")
+  set(counted_by_warning_PLUGIN "${_cbw_libdir}/counted_by_warning.so")
+else()
+  # This config file lives at <prefix>/<libdir>/cmake/counted_by_warning/
+  # and the plugin at <prefix>/<libdir>/, so the plugin is two levels up.
+  get_filename_component(_cbw_root "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
+  set(counted_by_warning_PLUGIN "${_cbw_root}/counted_by_warning.so")
+endif()
+
+if(NOT EXISTS "${counted_by_warning_PLUGIN}")
+  message(FATAL_ERROR
+      "counted_by_warning: plugin not found at "
+      "'${counted_by_warning_PLUGIN}'.\n"
+      "The installation looks incomplete "
+      "(expected counted_by_warning.so next to the install prefix's lib dir).")
+endif()
+
+if(NOT TARGET counted_by_warning::plugin)
+  add_library(counted_by_warning::plugin INTERFACE IMPORTED)
+  set_target_properties(counted_by_warning::plugin PROPERTIES
+    INTERFACE_COMPILE_OPTIONS "-fplugin=${counted_by_warning_PLUGIN}")
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/CountedByWarning.cmake")
+
+set(counted_by_warning_FOUND TRUE)
