@@ -379,11 +379,13 @@ if(CBW_RUN_TESTS)
     set(CBW_PLUGIN "$<TARGET_FILE:counted_by_warning>")
     set(CBW_CHECK_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_warnings.sh")
 
-    # add_cbw_test(<name> <source.c> <expected_warning_count> [OPTS O0 O1 ...])
+    # add_cbw_test(<name> <source.c> <expected_warning_count> [OPTS O0 O1 ...]
+    #              [EXTRA <space-separated extra compiler flags>])
     # OPTS entries are bare optimization-level names (no leading dash); the
-    # leading '-' is added here.  Default is a single -O1 run.
+    # leading '-' is added here.  Default is a single -O1 run.  EXTRA options
+    # are passed through to the compiler (e.g. sanitizer flags).
     function(add_cbw_test name src expected)
-        cmake_parse_arguments(ARG "" "" "OPTS" ${ARGN})
+        cmake_parse_arguments(ARG "" "" "OPTS;EXTRA" ${ARGN})
         if(NOT ARG_OPTS)
             set(ARG_OPTS "O1")
         endif()
@@ -393,7 +395,7 @@ if(CBW_RUN_TESTS)
                         "${CBW_XGCC}" "${CBW_XGCC_BINDIR}"
                         "${CBW_PLUGIN}"
                         "${CMAKE_CURRENT_SOURCE_DIR}/${src}"
-                        "${expected}" "-${o}")
+                        "${expected}" "-${o}" ${ARG_EXTRA})
         endforeach()
     endfunction()
 
@@ -457,6 +459,16 @@ if(CBW_RUN_TESTS)
     add_cbw_test(safe_trim         tests/safe_trim.c         0 OPTS ${CBW_OPT_LEVELS})
     add_cbw_test(safe_u32read      tests/safe_u32read.c      0 OPTS ${CBW_OPT_LEVELS})
     add_cbw_test(safe_loop         tests/safe_loop.c         0 OPTS ${CBW_OPT_LEVELS})
+
+    # Sanitizer regression: with -fsanitize=address,undefined the compiler
+    # reshapes index handling (duplicated SSA index names, .UBSAN_CHECK_ADD
+    # internal calls for signed arithmetic, address-computation statements
+    # next to real accesses).  The diagnostics must come out identical to a
+    # plain build — same warnings, no extras, no crashes.
+    add_cbw_test(warn_sanitizers tests/warn_sanitizers.c 3
+                 OPTS ${CBW_OPT_LEVELS} EXTRA "-fsanitize=address,undefined")
+    add_cbw_test(safe_sanitizers tests/safe_sanitizers.c 0
+                 OPTS ${CBW_OPT_LEVELS} EXTRA "-fsanitize=address,undefined")
 endif()
 
 # ---------------------------------------------------------------------------

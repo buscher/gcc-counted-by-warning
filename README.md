@@ -113,10 +113,17 @@ For each function it:
 4. **Decodes** the offset of every memory access rooted at an
    `.ACCESS_WITH_SIZE` result back into an index — a constant, `len + delta`
    (undoing `* elemsize`, conversions, and two's-complement wrap-around), or
-   an affine variable index `base + delta`.  The accessed object's size (in
-   elements) comes from the MEM_REF/ARRAY_REF type, so a multi-byte read such
-   as an inlined `memcpy` is accounted for in full.  For `ARRAY_REF` accesses
-   the index is already in element units.  GCC versions differ in whether a
+   an affine variable index `base + delta`.  Under `-fsanitize=undefined` the
+   same chains can be spelled differently — the frontend duplicates SSA index
+   names, and signed arithmetic is wrapped in `.UBSAN_CHECK_ADD` /
+   `.UBSAN_CHECK_SUB` internal calls — while sanitizer passes emit
+   address-computation statements (`&a[i]`) that are not accesses; all of
+   these shapes are decoded or skipped exactly as in a plain build, so
+   sanitized compilations produce the same diagnostics.  The accessed object's
+   size (in elements) comes from the MEM_REF/ARRAY_REF type, so a multi-byte
+   read such as an inlined `memcpy` is accounted for in full.  For
+   `ARRAY_REF` accesses the index is already in element units.  GCC versions
+   differ in whether a
    `memcpy`/`memmove`/`memset`/`memcmp`/`memchr` on a counted-by buffer has already been
    lowered to a MEM_REF at this point or is still a builtin call (GCC 16 keeps the
    `__builtin___memcpy_chk` form at -O1); both shapes are recognised — for
@@ -256,8 +263,9 @@ There are two suites, covering both `counted_by` attribute forms:
 ctest --test-dir build --output-on-failure
 ```
 
-Verified: 150/150 cases on both GCC 16.2.1 (system installation) and GCC 17
-(source + build tree).
+Verified: 156/156 cases on both GCC 16.2.1 (system installation) and GCC 17
+(source + build tree) — including the sanitizer regression cases compiled
+with `-fsanitize=address,undefined` at every optimization level.
 
 ## Using the plugin
 
@@ -266,6 +274,13 @@ gcc -fplugin=/path/to/build/counted_by_warning.so -O1 your_file.c
 ```
 
 Add `-Werror` to turn the warnings into errors if you want to enforce them.
+
+The plugin composes with `-fsanitize=address,undefined`: the sanitizer's
+reshaping of index handling (duplicated SSA names, checked-arithmetic
+internal calls, extra address computations) is decoded transparently, so
+sanitized builds produce the same diagnostics as plain ones — no lost
+warnings, no duplicates, no crashes.  Dedicated regression cases for this
+are in `tests/warn_sanitizers.c` and `tests/safe_sanitizers.c`.
 
 ## Integrating into other CMake projects
 

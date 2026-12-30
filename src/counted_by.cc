@@ -243,6 +243,60 @@ static HOST_WIDE_INT interpret_signed(unsigned HOST_WIDE_INT c, unsigned prec)
     return (HOST_WIDE_INT)c - (((unsigned HOST_WIDE_INT)1) << prec);
 }
 
+/* The effective arithmetic operator and operands of the defining statement
+   of SSA name SSA, for the affine `base +/- const` forms the analysis
+   reasons about.  Besides plain PLUS_EXPR / MINUS_EXPR assignments, this
+   sees through the internal calls -fsanitize=undefined wraps signed
+   arithmetic in: IFN_UBSAN_CHECK_ADD(a, b) evaluates a + b with an
+   overflow check, IFN_UBSAN_CHECK_SUB(a, b) evaluates a - b.  The checked
+   result is the very value the plain operator produces, so treating the
+   two forms identically keeps the analysis sound and gives sanitized
+   builds the same verdicts as plain ones (the internal calls only exist
+   under -fsanitize=undefined, so plain builds never take the new path).
+   Returns false for anything else — parameters, phis, other operators,
+   unknown internal calls. */
+static bool affine_op(tree ssa, enum tree_code *code, tree *a, tree *b)
+{
+    if (!is_ssa_p(ssa)) {
+        return false;
+    }
+    gimple *st = SSA_NAME_DEF_STMT(ssa);
+    if (!st) {
+        return false;
+    }
+    if (gimple_code(st) == GIMPLE_ASSIGN) {
+        enum tree_code c = gimple_assign_rhs_code(st);
+        if (c != PLUS_EXPR && c != MINUS_EXPR) {
+            return false;
+        }
+        *code = c;
+        *a = gimple_assign_rhs1(st);
+        *b = gimple_assign_rhs2(st);
+        return true;
+    }
+    if (gimple_code(st) == GIMPLE_CALL && gimple_call_internal_p(st)) {
+        enum tree_code c = ERROR_MARK;
+        switch (gimple_call_internal_fn(st)) {
+        case IFN_UBSAN_CHECK_ADD:
+            c = PLUS_EXPR;
+            break;
+        case IFN_UBSAN_CHECK_SUB:
+            c = MINUS_EXPR;
+            break;
+        default:
+            break;
+        }
+        if (c == ERROR_MARK) {
+            return false;
+        }
+        *code = c;
+        *a = gimple_call_arg(st, 0);
+        *b = gimple_call_arg(st, 1);
+        return true;
+    }
+    return false;
+}
+
 /* Decompose the value of SSA name EXPR into a variable base and a constant
    delta such that EXPR == base + delta, where `base` is the conversion root
    of the underlying variable (so the same variable reached through different
@@ -272,24 +326,19 @@ static bool decompose_index_expr(tree expr, tree *base, HOST_WIDE_INT *delta)
         return false;
     }
 
-    gimple *st = SSA_NAME_DEF_STMT(cur);
-
-    /* Plain root value (parameter, phi, load, ...): base + 0. */
-    if (!st || !is_gimple_assign(st)) {
-        *base = cur;
-        *delta = 0;
-        return true;
-    }
-
-    enum tree_code code = gimple_assign_rhs_code(st);
-    if (code != PLUS_EXPR && code != MINUS_EXPR) {
+    /* Plain root value (parameter, phi, load, ...) or a non-affine
+       definition: base + 0.  Affine definitions — plain PLUS_EXPR /
+       MINUS_EXPR assignments and the UBSan internal calls wrapping them
+       under -fsanitize=undefined (see affine_op) — are decomposed below. */
+    enum tree_code code = ERROR_MARK;
+    tree a = NULL_TREE, b = NULL_TREE;
+    if (!affine_op(cur, &code, &a, &b)) {
         *base = cur;
         *delta = 0;
         return true;
     }
 
     /* `cur = var +/- const`: decompose. */
-    tree a = gimple_assign_rhs1(st), b = gimple_assign_rhs2(st);
     tree var_op = NULL_TREE, cst_op = NULL_TREE;
     if (is_ssa_p(a) && TREE_CODE(b) == INTEGER_CST) {
         var_op = a;
@@ -1400,6 +1449,15 @@ bool analyzer::find_access_offset(tree ref, awss_info *info, tree *offset,
 {
     *index_in_elements = false;
     *size_bytes = 0;
+    /* A top-level ADDR_EXPR is an address computation (`&a[i]`), not an
+       access: nothing is dereferenced by this statement.  Sanitizer
+       passes emit such statements next to the real access; scanning them
+       would report the access more than once.  (strip_conv peels
+       ADDR_EXPR for the operand chains below, but the operand of the
+       statement itself must not be an address-only expression.) */
+    if (ref && TREE_CODE(ref) == ADDR_EXPR) {
+        return false;
+    }
     ref = strip_conv(ref);
     if (!ref) {
         return false;
@@ -1593,6 +1651,19 @@ index_info analyzer::decode_index(tree offset, unsigned HOST_WIDE_INT elemsize,
             cur = gimple_assign_rhs1(st);
             continue;
         }
+        /* Follow trivial copies (`x = y`).  Early passes duplicate SSA
+           names — e.g. -fsanitize=undefined makes the frontend emit
+           `off.1 = off(D)` so the bounds check and the access can share
+           one value — and the guard may track the original while the
+           access uses the copy.  A copy carries the same value, so
+           following it cannot make the analysis unsound. */
+        if (gimple_assign_single_p(st)) {
+            tree rhs1 = gimple_assign_rhs1(st);
+            if (is_ssa_p(rhs1)) {
+                cur = rhs1;
+                continue;
+            }
+        }
         break;
     }
 
@@ -1609,44 +1680,41 @@ index_info analyzer::decode_index(tree offset, unsigned HOST_WIDE_INT elemsize,
         return (index_info){IDX_LEN, 0};
     }
 
-    gimple *st = SSA_NAME_DEF_STMT(cur);
-    if (st && is_gimple_assign(st)) {
-        enum tree_code code = gimple_assign_rhs_code(st);
-        if (code == PLUS_EXPR || code == MINUS_EXPR) {
-            tree a = gimple_assign_rhs1(st), b = gimple_assign_rhs2(st);
-            tree len_op = NULL_TREE, cst_op = NULL_TREE;
-            if (is_load_of_field(a, len_field) && TREE_CODE(b) == INTEGER_CST) {
-                len_op = a;
-                cst_op = b;
-            } else if (is_load_of_field(b, len_field) &&
-                       TREE_CODE(a) == INTEGER_CST) {
-                len_op = b;
-                cst_op = a;
+    enum tree_code code = ERROR_MARK;
+    tree a = NULL_TREE, b = NULL_TREE;
+    if (affine_op(cur, &code, &a, &b)) {
+        tree len_op = NULL_TREE, cst_op = NULL_TREE;
+        if (is_load_of_field(a, len_field) && TREE_CODE(b) == INTEGER_CST) {
+            len_op = a;
+            cst_op = b;
+        } else if (is_load_of_field(b, len_field) &&
+                   TREE_CODE(a) == INTEGER_CST) {
+            len_op = b;
+            cst_op = a;
+        }
+        if (len_op && cst_op) {
+            unsigned HOST_WIDE_INT c = tree_to_uhwi(cst_op);
+            unsigned prec = TYPE_PRECISION(TREE_TYPE(cur));
+            HOST_WIDE_INT delta;
+            if (code == PLUS_EXPR) {
+                delta = interpret_signed(c, prec);
+            } else if (len_op == a) { /* len - c */
+                delta = -(HOST_WIDE_INT)c;
+            } else {
+                return res; /* c - len: not a useful form. */
             }
-            if (len_op && cst_op) {
-                unsigned HOST_WIDE_INT c = tree_to_uhwi(cst_op);
-                unsigned prec = TYPE_PRECISION(TREE_TYPE(cur));
-                HOST_WIDE_INT delta;
-                if (code == PLUS_EXPR) {
-                    delta = interpret_signed(c, prec);
-                } else if (len_op == a) { /* len - c */
-                    delta = -(HOST_WIDE_INT)c;
-                } else {
-                    return res; /* c - len: not a useful form. */
-                }
-                return (index_info){IDX_LEN, delta};
-            }
+            return (index_info){IDX_LEN, delta};
+        }
 
-            /* Not len-based: an affine `base + delta` over a guard-tracked
-               variable base (e.g. reading ptr[offset] when the guard talks
-               about offset + 4). */
-            tree base = NULL_TREE;
-            HOST_WIDE_INT d = 0;
-            if (decompose_index_expr(cur, &base, &d)) {
-                unsigned jpos;
-                if (find_idx_var(base, &jpos)) {
-                    return (index_info){IDX_VAR, 0, jpos, d};
-                }
+        /* Not len-based: an affine `base + delta` over a guard-tracked
+           variable base (e.g. reading ptr[offset] when the guard talks
+           about offset + 4). */
+        tree base = NULL_TREE;
+        HOST_WIDE_INT d = 0;
+        if (decompose_index_expr(cur, &base, &d)) {
+            unsigned jpos;
+            if (find_idx_var(base, &jpos)) {
+                return (index_info){IDX_VAR, 0, jpos, d};
             }
         }
     }
