@@ -39,6 +39,7 @@ the plugin warns when, at the point of the access, the guaranteed lower bound of
 | `ptr[offset]`      | `if (len > offset)`   | ✅ ok   | Guard proves `offset < len`. |
 | 4-byte read at `ptr[offset]` | `if (len >= offset + 4)` | ✅ ok | Guard proves 4 elements of room — exactly what the read needs. |
 | 4-byte read at `ptr[offset]` | `if (len >= offset + 1)` | ⚠ warn | Guard proves only 1 element of room; the read reaches 4. |
+| `memcpy(&ptr[offset], src, n)` | `len >= offset + 4` and `n <= 8` | ⚠ warn | Only 4 elements of room are proven, but the copy can reach 8. |
 | `ptr[1]`           | `if (len < 5)`        | ⚠ warn  | The guard bounds `len` from above only; nothing proves `len >= 2`. |
 | `ptr[2]`           | `if (len < 5)`        | ⚠ warn  | Same: `len` may be `0..4`, so `ptr[2]` may be out of bounds. |
 | `ptr[1]`           | `if (len < 2) return;`| ✅ ok   | The early return leaves `len >= 2` on the fall-through edge. |
@@ -48,6 +49,7 @@ the plugin warns when, at the point of the access, the guaranteed lower bound of
 | `ptr[2] = v` (store) | `if (len >= 2)`     | ⚠ warn  | Stores are accesses too. |
 | `ptr[i]`           | `for (i = 0; i < len; i++)` | ✅ ok | The classic safe loop: `i < len` on every access. |
 | `ptr[i]`           | `for (i = 0; i <= len; i++)` | ⚠ warn | `i == len` gets through, one past the end. |
+| 2-byte read at `&list[0]` via wider-type cast | `if (len > 0)` | ⚠ warn | The cast dereference reaches 2 elements; `len >= 1` does not cover it. |
 | `ptr[2]`           | `if (len > 1 && len < 5)` | ⚠ warn | Only `len >= 2` is proven; `len == 2` leaves the index one past the end. |
 | 4-byte read at `ptr[0]` | `if (len > 0)`  | ⚠ warn  | The read spans `[0, 4)`; `len == 1..3` runs past the end. |
 
@@ -95,10 +97,12 @@ For each function it:
    silent.
 3. **Runs a forward "must" dataflow** over the CFG computing, per length field
    and per basic block, the largest lower bound on `len` that is guaranteed to
-   hold there, and per guard-tracked variable index the strongest
-   index/length relation (join = min over incoming edges; a guard's bound is
-   injected only on the edge it actually proves — the true edge for
-   `len >= C`, the false edge for an early-return `len < C` guard).  Alongside
+   hold there, per guard-tracked variable index the strongest index/length
+   relation, and per variable bounded from above by a non-length block-final
+   comparison (`size <= C`) the strongest proven cap (join = min over incoming
+   edges; a guard's bound is injected only on the edge it actually proves —
+   the true edge for `len >= C`, the false edge for an early-return
+   `len < C` guard).  Alongside
    it, a per-block "guarded" flag propagates the guarded-but-insufficient
    marker (join = or over incoming edges; a block-final comparison that raises
    no bound injects it on its true edge, and it then flows onward so nested
@@ -113,7 +117,10 @@ For each function it:
    `memcpy`/`memmove`/`memset`/`memcmp` on a counted-by buffer has already been
    lowered to a MEM_REF at this point or is still a builtin call (GCC 16 keeps the
    `__builtin___memcpy_chk` form at -O1); both shapes are recognised — for
-   builtin calls the byte count is taken from the call's size argument.
+   builtin calls the byte count is taken from the call's size argument; a
+   non-constant size argument is bounded by the strongest cap proven on
+   every path reaching the call (e.g. `size <= 8`), and skipped when no cap
+   is proven.
 5. **Warns** (via `warning_at`, greppable prefix `counted-by-bounds:`) when the
    index cannot be proven to satisfy `0 <= index < len` — for constant
    indices the whole accessed object is accounted for (a 4-byte read at
@@ -242,7 +249,7 @@ There are two suites, covering both `counted_by` attribute forms:
 ctest --test-dir build --output-on-failure
 ```
 
-Verified: 138/138 cases on both GCC 16.2.1 (system installation) and GCC 17
+Verified: 144/144 cases on both GCC 16.2.1 (system installation) and GCC 17
 (source + build tree).
 
 ## Using the plugin
@@ -350,7 +357,10 @@ variable `counted_by_warning_PLUGIN` holds the absolute path of the installed
   marker rather than a bound — upper-bound-only comparisons (`len < C`,
   `len <= C`, `C > len`, `C >= len`), whose **false** edge additionally proves
   a lower bound (the early-return idiom `if (len < C) return;` yields
-  `len >= C` on the fall-through path).  Complex control flow, loop-carried
+  `len >= C` on the fall-through path).  Comparisons that do not involve the
+  length at all but bound an operand from above (`size <= C`, `size < C`,
+  `size == C` and the flipped forms) are tracked as size caps for
+  variable-size mem* calls.  Complex control flow, loop-carried
   bounds, or bounds established via function calls are not modelled (the
   access is then left un-warned).
 - **Unguarded accesses are silent.**  An access with no proven lower bound on

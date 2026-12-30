@@ -177,6 +177,16 @@ struct guard_rec {
     basic_block false_bb;
 };
 
+/* A block-final comparison that does not involve the length but bounds one
+   of its operands from above — e.g. `size <= 8` proves `size` at most 8 on
+   the true edge.  Used to bound the byte count of a variable-size mem* call
+   (the count is a runtime value the length relations say nothing about). */
+struct cap_rec {
+    tree var;                   /* the SSA name bounded from above.  */
+    unsigned HOST_WIDE_INT cap; /* var <= cap holds on the true edge.  */
+    basic_block true_bb;        /* the true successor block.  */
+};
+
 /* ------------------------------------------------------------------ */
 /* Helpers                                                             */
 /* ------------------------------------------------------------------ */
@@ -551,6 +561,16 @@ namespace
            flows onward so nested guards still mark later accesses). */
         vec<unsigned char> guard_seen{};
 
+        /* Variables bounded from above by a block-final comparison that does
+           not involve the length (registered by build_guards), and the
+           dataflow result for them: caps[bi*ncap+j] is 0 when no cap is
+           proven at block bi for cap_vars[j], otherwise the strongest
+           (smallest) upper bound on the value on every path reaching bi. */
+        vec<tree> cap_vars{};
+        hash_map<tree, unsigned> cap_pos;
+        vec<unsigned HOST_WIDE_INT> caps{};
+        hash_map<basic_block, cap_rec> cap_guard;
+
         void run();
 
         tree len_field_of_load(tree ssa);
@@ -570,6 +590,7 @@ namespace
         bool find_idx_var(tree base, unsigned *pos);
         void collect_awss();
         void build_guards();
+        void record_cap_guard(basic_block bb, gcond *cond);
         void run_dataflow();
         void scan_and_warn();
     };
@@ -840,6 +861,11 @@ void analyzer::build_guards()
             }
         }
         if (!len_field) {
+            /* The comparison does not involve the length, but it may still
+               bound one of its operands from above (`size <= 8`): record
+               that cap so variable-size mem* calls can be checked against
+               the proven byte count. */
+            record_cap_guard(bb, cond);
             continue;
         }
 
@@ -1026,6 +1052,86 @@ void analyzer::build_guards()
     }
 }
 
+/* A block-final comparison that does not involve the length may still bound
+   one of its operands from above: `size <= 8` proves size at most 8 on the
+   true edge.  Record such a cap (keyed on the exact SSA name of the bounded
+   operand) so a variable-size mem* call in the guarded region can be checked
+   against the proven byte count instead of being skipped.
+
+   Only the forms that yield a numeric upper bound are recognised, in both
+   operand orders:  var <= C / C >= var  -> cap C;  var < C / C > var -> cap
+   C - 1 (C > 0);  var == C / C == var  -> cap C.  The operand must be
+   unsigned: a signed variable can be negative, and the converted size
+   argument would wrap to a huge value.  No peeling of conversions: the cap
+   is recorded for the exact SSA compared, and a differently-spelled operand
+   at the call site simply finds no cap (silence, the safe default). */
+void analyzer::record_cap_guard(basic_block bb, gcond *cond)
+{
+    enum tree_code code = gimple_cond_code(cond);
+    tree lhs = gimple_cond_lhs(cond);
+    tree rhs = gimple_cond_rhs(cond);
+
+    tree var = NULL_TREE;
+    tree cst = NULL_TREE;
+    bool strict = false;
+    if (is_ssa_p(lhs) && TREE_CODE(rhs) == INTEGER_CST) {
+        var = lhs;
+        cst = rhs;
+        if (code == LT_EXPR) {
+            strict = true;
+        } else if (code != LE_EXPR && code != EQ_EXPR) {
+            return;
+        }
+    } else if (is_ssa_p(rhs) && TREE_CODE(lhs) == INTEGER_CST) {
+        var = rhs;
+        cst = lhs;
+        if (code == GT_EXPR) {
+            strict = true;
+        } else if (code != GE_EXPR && code != EQ_EXPR) {
+            return;
+        }
+    } else {
+        return;
+    }
+
+    if (!tree_fits_uhwi_p(cst)) {
+        return;
+    }
+    unsigned HOST_WIDE_INT c = tree_to_uhwi(cst);
+    if (strict) {
+        if (c == 0) {
+            return; /* var < 0 is never true (unsigned): no cap. */
+        }
+        c--;
+    }
+    if (!TYPE_UNSIGNED(TREE_TYPE(var))) {
+        return; /* signed operand: the converted size may wrap. */
+    }
+
+    basic_block true_bb = NULL;
+    edge e;
+    edge_iterator ei;
+    FOR_EACH_EDGE(e, ei, bb->succs)
+    {
+        if (e->flags & EDGE_TRUE_VALUE) {
+            true_bb = e->dest;
+        }
+    }
+    if (!true_bb) {
+        return;
+    }
+
+    if (!cap_pos.get(var)) {
+        cap_pos.put(var, cap_vars.length());
+        cap_vars.safe_push(var);
+    }
+    cap_rec g;
+    g.var = var;
+    g.cap = c;
+    g.true_bb = true_bb;
+    cap_guard.put(bb, g);
+}
+
 /* Forward "must" dataflow computing a guaranteed lower bound for each length
    field at every basic block. */
 void analyzer::run_dataflow()
@@ -1055,6 +1161,13 @@ void analyzer::run_dataflow()
     rels.safe_grow(nb * nidx, true);
     for (unsigned i = 0; i < rels.length(); i++) {
         rels[i] = 0;
+    }
+
+    unsigned ncap = cap_vars.length();
+    caps.create(nb * ncap);
+    caps.safe_grow(nb * ncap, true);
+    for (unsigned i = 0; i < caps.length(); i++) {
+        caps[i] = 0;
     }
 
     /* create() only reserves capacity and safe_grow() leaves the new
@@ -1148,6 +1261,43 @@ void analyzer::run_dataflow()
                     best = 0;
                 }
                 unsigned HOST_WIDE_INT &cur = rels[bi * nidx + j];
+                if (best != cur) {
+                    cur = best;
+                    changed = true;
+                }
+            }
+
+            /* Same "must" dataflow for the size caps proven by non-length
+               block-final comparisons: a predecessor's cap guard applies on
+               its true edge regardless of the predecessor's own state (the
+               comparison itself proves the bound on that edge), and elsewhere
+               the predecessor's cap flows through.  The meet over
+               predecessors is the weakest cap proven on all incoming edges
+               (0 = no cap proven). */
+            for (unsigned j = 0; j < ncap; j++) {
+                unsigned HOST_WIDE_INT best = 0;
+                bool first = true;
+                FOR_EACH_EDGE(e, ei, bb->preds)
+                {
+                    basic_block p = e->src;
+                    unsigned *pi_p = bb_pos.get(p);
+                    unsigned HOST_WIDE_INT contrib =
+                        pi_p ? caps[*pi_p * ncap + j] : 0;
+                    cap_rec *g = cap_guard.get(p);
+                    if (g && g->var == cap_vars[j] && g->true_bb == bb) {
+                        if (g->cap > contrib) {
+                            contrib = g->cap;
+                        }
+                    }
+                    if (first || contrib < best) {
+                        best = contrib;
+                        first = false;
+                    }
+                }
+                if (first) {
+                    best = 0;
+                }
+                unsigned HOST_WIDE_INT &cur = caps[bi * ncap + j];
                 if (best != cur) {
                     cur = best;
                     changed = true;
@@ -1566,7 +1716,10 @@ bool analyzer::report_access(gimple *stmt, unsigned bi, const awss_info &info,
    plain memcpy to MEM_REFs at this anchor point on some versions and
    leaves the builtin call in place on others, so both shapes must be
    recognised; MEM_REF shapes are handled by scan_and_warn's reference
-   scan.  At most one diagnostic is emitted per call. */
+   scan.  A non-constant size argument is bounded by the strongest cap
+   proven on every path reaching the call (see record_cap_guard); with no
+   cap proven the call is skipped.  At most one diagnostic is emitted per
+   call. */
 void analyzer::scan_mem_builtin_call(gimple *stmt, unsigned bi, bool is_set)
 {
     unsigned nargs = gimple_call_num_args(stmt);
@@ -1575,13 +1728,20 @@ void analyzer::scan_mem_builtin_call(gimple *stmt, unsigned bi, bool is_set)
     }
 
     tree size_arg = strip_conv(gimple_call_arg(stmt, 2));
-    if (!size_arg || TREE_CODE(size_arg) != INTEGER_CST ||
-        !tree_fits_uhwi_p(size_arg)) {
-        return; /* non-constant size: skip rather than guess. */
+    unsigned HOST_WIDE_INT size_bytes = 0;
+    if (size_arg && TREE_CODE(size_arg) == INTEGER_CST &&
+        tree_fits_uhwi_p(size_arg)) {
+        size_bytes = tree_to_uhwi(size_arg);
+    } else if (size_arg && is_ssa_p(size_arg)) {
+        /* Variable size: use the upper bound proven on every path reaching
+           this call, if any. */
+        unsigned *cpos = cap_pos.get(size_arg);
+        if (cpos) {
+            size_bytes = caps[bi * cap_vars.length() + *cpos];
+        }
     }
-    unsigned HOST_WIDE_INT size_bytes = tree_to_uhwi(size_arg);
     if (size_bytes == 0) {
-        return; /* zero-length access. */
+        return; /* zero-length access, or no size reasoning. */
     }
 
     /* dest for all forms (a write); src additionally for the copy forms and
