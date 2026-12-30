@@ -69,6 +69,7 @@
    to refuse to load into a compiler from a different GCC major release —
    see gcc_version_supported below. */
 #include "plugin-version.h"
+#include "input.h"
 
 int plugin_is_GPL_compatible;
 
@@ -185,6 +186,11 @@ struct cap_rec {
     tree var;                   /* the SSA name bounded from above.  */
     unsigned HOST_WIDE_INT cap; /* var <= cap holds on the true edge.  */
     basic_block true_bb;        /* the true successor block.  */
+    /* Upper bound guaranteed on the FALSE edge (the early-return idiom
+       `if (var > C) return;` falls through with var <= C); 0 when the false
+       edge proves no cap. */
+    unsigned HOST_WIDE_INT false_cap;
+    basic_block false_bb;
 };
 
 /* ------------------------------------------------------------------ */
@@ -462,8 +468,8 @@ static bool should_warn(index_info idx, unsigned HOST_WIDE_INT lo,
 }
 
 /* Recognise calls to the mem* builtins (memcpy, memmove, mempcpy, memset and
-   their _chk variants, plus memcmp), which copy, fill, or compare a buffer of
-   a known byte count.
+   their _chk variants, plus memcmp and memchr), which copy, fill, compare, or
+   scan a buffer of a known byte count.
    GCC versions disagree on how these appear in GIMPLE at this pass's anchor
    point: some keep the plain BUILT_IN_MEMCPY form, while e.g. GCC 16 inlines
    an artificial `memcpy` wrapper whose body calls `__builtin___memcpy_chk`,
@@ -472,10 +478,10 @@ static bool should_warn(index_info idx, unsigned HOST_WIDE_INT lo,
    leading `__builtin` marker, leading underscores and a trailing `_chk`.
 
    On success *is_set is true for the memset family (one pointer argument),
-   false for the copy forms and for memcmp (two pointer arguments — for memcmp
-   both are reads, but bounds analysis treats reads and writes alike), and the
-   byte count is always argument 2 (the trailing object-size argument of the
-   _chk forms is irrelevant here). */
+   false for the copy forms, memcmp (both pointer arguments are reads —
+   bounds analysis treats reads and writes alike) and memchr (its pointer
+   argument is scanned), and the byte count is always argument 2 (the
+   trailing object-size argument of the _chk forms is irrelevant here). */
 static bool is_mem_builtin_call(const gimple *stmt, bool *is_set)
 {
     if (gimple_code(stmt) != GIMPLE_CALL) {
@@ -486,6 +492,7 @@ static bool is_mem_builtin_call(const gimple *stmt, bool *is_set)
         BUILT_IN_MEMCPY,      BUILT_IN_MEMCPY_CHK, BUILT_IN_MEMMOVE,
         BUILT_IN_MEMMOVE_CHK, BUILT_IN_MEMPCPY,    BUILT_IN_MEMPCPY_CHK,
         BUILT_IN_MEMSET,      BUILT_IN_MEMSET_CHK, BUILT_IN_MEMCMP,
+        BUILT_IN_MEMCHR,
     };
     for (enum built_in_function code : builtin_codes) {
         if (gimple_call_builtin_p(stmt, code)) {
@@ -524,7 +531,7 @@ static bool is_mem_builtin_call(const gimple *stmt, bool *is_set)
     *is_set = !strcmp(buf, "memset");
     return !strcmp(buf, "memcpy") || !strcmp(buf, "memmove") ||
            !strcmp(buf, "mempcpy") || !strcmp(buf, "memset") ||
-           !strcmp(buf, "memcmp");
+           !strcmp(buf, "memcmp") || !strcmp(buf, "memchr");
 }
 
 /* ------------------------------------------------------------------ */
@@ -1053,71 +1060,111 @@ void analyzer::build_guards()
 }
 
 /* A block-final comparison that does not involve the length may still bound
-   one of its operands from above: `size <= 8` proves size at most 8 on the
-   true edge.  Record such a cap (keyed on the exact SSA name of the bounded
-   operand) so a variable-size mem* call in the guarded region can be checked
-   against the proven byte count instead of being skipped.
+   one of its operands from above.  Record such caps (keyed on the exact SSA
+   name of the bounded operand) so variable-size mem* calls in the guarded
+   region can be checked against the proven byte count instead of being
+   skipped.  Two idioms are covered, in both operand orders:
 
-   Only the forms that yield a numeric upper bound are recognised, in both
-   operand orders:  var <= C / C >= var  -> cap C;  var < C / C > var -> cap
-   C - 1 (C > 0);  var == C / C == var  -> cap C.  The operand must be
-   unsigned: a signed variable can be negative, and the converted size
-   argument would wrap to a huge value.  No peeling of conversions: the cap
-   is recorded for the exact SSA compared, and a differently-spelled operand
-   at the call site simply finds no cap (silence, the safe default). */
+     direct cap     var <= C / C >= var / var == C   -> cap C on the true
+                  var < C  / C > var                 -> cap C - 1
+     early return   var > C  / C < var               -> cap C on the FALSE
+                  var >= C / C <= var                -> cap C - 1
+                  (`if (var > C) return;` falls through with var <= C)
+
+   The operand must be unsigned: a signed variable can be negative, and the
+   converted size argument would wrap to a huge value.  No peeling of
+   conversions: the cap is recorded for the exact SSA compared, and a
+   differently-spelled operand at the call site simply finds no cap (silence,
+   the safe default). */
 void analyzer::record_cap_guard(basic_block bb, gcond *cond)
 {
     enum tree_code code = gimple_cond_code(cond);
     tree lhs = gimple_cond_lhs(cond);
     tree rhs = gimple_cond_rhs(cond);
 
-    tree var = NULL_TREE;
-    tree cst = NULL_TREE;
-    bool strict = false;
-    if (is_ssa_p(lhs) && TREE_CODE(rhs) == INTEGER_CST) {
-        var = lhs;
-        cst = rhs;
-        if (code == LT_EXPR) {
-            strict = true;
-        } else if (code != LE_EXPR && code != EQ_EXPR) {
-            return;
-        }
-    } else if (is_ssa_p(rhs) && TREE_CODE(lhs) == INTEGER_CST) {
-        var = rhs;
-        cst = lhs;
-        if (code == GT_EXPR) {
-            strict = true;
-        } else if (code != GE_EXPR && code != EQ_EXPR) {
-            return;
-        }
-    } else {
+    bool var_on_lhs = is_ssa_p(lhs) && TREE_CODE(rhs) == INTEGER_CST;
+    bool var_on_rhs = is_ssa_p(rhs) && TREE_CODE(lhs) == INTEGER_CST;
+    if (!var_on_lhs && !var_on_rhs) {
         return;
     }
-
+    tree var = var_on_lhs ? lhs : rhs;
+    tree cst = var_on_lhs ? rhs : lhs;
     if (!tree_fits_uhwi_p(cst)) {
         return;
     }
     unsigned HOST_WIDE_INT c = tree_to_uhwi(cst);
-    if (strict) {
-        if (c == 0) {
-            return; /* var < 0 is never true (unsigned): no cap. */
-        }
-        c--;
-    }
     if (!TYPE_UNSIGNED(TREE_TYPE(var))) {
         return; /* signed operand: the converted size may wrap. */
     }
 
+    unsigned HOST_WIDE_INT cap = 0;       /* true edge */
+    unsigned HOST_WIDE_INT false_cap = 0; /* false edge */
+    if (var_on_lhs) {
+        switch (code) {
+        case LT_EXPR:
+            if (c > 0) {
+                cap = c - 1; /* var < C => var <= C - 1 */
+            }
+            break;
+        case LE_EXPR:
+            cap = c; /* var <= C */
+            break;
+        case EQ_EXPR:
+            cap = c; /* var == C */
+            break;
+        case GT_EXPR:
+            false_cap = c; /* false edge: var <= C */
+            break;
+        case GE_EXPR:
+            if (c > 0) {
+                false_cap = c - 1; /* false edge: var < C */
+            }
+            break;
+        default:
+            break;
+        }
+    } else {
+        switch (code) {
+        case LT_EXPR:
+            false_cap = c; /* C < var is false => var <= C */
+            break;
+        case LE_EXPR:
+            if (c > 0) {
+                false_cap = c - 1; /* C <= var is false => var < C */
+            }
+            break;
+        case GE_EXPR:
+            cap = c; /* C >= var */
+            break;
+        case GT_EXPR:
+            if (c > 0) {
+                cap = c - 1; /* C > var => var <= C - 1 */
+            }
+            break;
+        case EQ_EXPR:
+            cap = c;
+            break;
+        default:
+            break;
+        }
+    }
+    if (!cap && !false_cap) {
+        return;
+    }
+
     basic_block true_bb = NULL;
+    basic_block false_bb = NULL;
     edge e;
     edge_iterator ei;
     FOR_EACH_EDGE(e, ei, bb->succs)
     {
         if (e->flags & EDGE_TRUE_VALUE) {
             true_bb = e->dest;
+        } else if (e->flags & EDGE_FALSE_VALUE) {
+            false_bb = e->dest;
         }
     }
-    if (!true_bb) {
+    if (!true_bb || (false_cap && !false_bb)) {
         return;
     }
 
@@ -1127,8 +1174,10 @@ void analyzer::record_cap_guard(basic_block bb, gcond *cond)
     }
     cap_rec g;
     g.var = var;
-    g.cap = c;
+    g.cap = cap;
     g.true_bb = true_bb;
+    g.false_cap = false_cap;
+    g.false_bb = false_bb;
     cap_guard.put(bb, g);
 }
 
@@ -1269,9 +1318,10 @@ void analyzer::run_dataflow()
 
             /* Same "must" dataflow for the size caps proven by non-length
                block-final comparisons: a predecessor's cap guard applies on
-               its true edge regardless of the predecessor's own state (the
-               comparison itself proves the bound on that edge), and elsewhere
-               the predecessor's cap flows through.  The meet over
+               the edge its comparison actually proves (the true edge for
+               `var <= C`, the false edge for the early-return idiom
+               `var > C`), regardless of the predecessor's own state;
+               elsewhere the predecessor's cap flows through.  The meet over
                predecessors is the weakest cap proven on all incoming edges
                (0 = no cap proven). */
             for (unsigned j = 0; j < ncap; j++) {
@@ -1284,9 +1334,14 @@ void analyzer::run_dataflow()
                     unsigned HOST_WIDE_INT contrib =
                         pi_p ? caps[*pi_p * ncap + j] : 0;
                     cap_rec *g = cap_guard.get(p);
-                    if (g && g->var == cap_vars[j] && g->true_bb == bb) {
-                        if (g->cap > contrib) {
-                            contrib = g->cap;
+                    if (g && g->var == cap_vars[j]) {
+                        if (g->true_bb == bb) {
+                            if (g->cap > contrib) {
+                                contrib = g->cap;
+                            }
+                        } else if (g->false_bb == bb &&
+                                   g->false_cap > contrib) {
+                            contrib = g->false_cap;
                         }
                     }
                     if (first || contrib < best) {
@@ -1644,8 +1699,29 @@ bool analyzer::report_access(gimple *stmt, unsigned bi, const awss_info &info,
     }
 
     location_t loc = gimple_location(stmt);
-    if (loc == UNKNOWN_LOCATION) {
-        loc = DECL_SOURCE_LOCATION(cfun->decl);
+    if (loc == UNKNOWN_LOCATION || in_system_header_at(loc)) {
+        /* The statement's location is unknown or flagged as a system-header
+           location, where GCC silently drops warnings (unless
+           -Wsystem-headers).  That happens for calls expanded from a
+           function-like macro defined in a system header — glibc, for
+           example, wraps memchr/strchr in a _Generic-based const-generic
+           macro under C23.  Fall back to the defining statement of the
+           pointer's .ACCESS_WITH_SIZE result (user code, normally the same
+           line), else to the enclosing function's location. */
+        loc = UNKNOWN_LOCATION;
+        if (info.result && is_ssa_p(info.result)) {
+            gimple *def = SSA_NAME_DEF_STMT(info.result);
+            if (def) {
+                location_t def_loc = gimple_location(def);
+                if (def_loc != UNKNOWN_LOCATION &&
+                    !in_system_header_at(def_loc)) {
+                    loc = def_loc;
+                }
+            }
+        }
+        if (loc == UNKNOWN_LOCATION) {
+            loc = DECL_SOURCE_LOCATION(cfun->decl);
+        }
     }
 
     if (idx.kind == IDX_CONST) {
@@ -1744,9 +1820,10 @@ void analyzer::scan_mem_builtin_call(gimple *stmt, unsigned bi, bool is_set)
         return; /* zero-length access, or no size reasoning. */
     }
 
-    /* dest for all forms (a write); src additionally for the copy forms and
-       for memcmp (both of whose pointer arguments are reads — bounds analysis
-       treats reads and writes alike). */
+    /* dest for all forms (a write); src additionally for the copy forms,
+       for memcmp (both of whose pointer arguments are reads) and for memchr
+       (its scanned pointer) — bounds analysis treats reads and writes
+       alike. */
     int last = is_set ? 0 : 1;
     for (unsigned a = 0; a <= (unsigned)last; a++) {
         awss_info info;

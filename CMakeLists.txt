@@ -444,6 +444,8 @@ if(CBW_RUN_TESTS)
     add_cbw_test(warn_loop_off_by_one tests/warn_loop_off_by_one.c 1 OPTS ${CBW_OPT_LEVELS})
     add_cbw_test(warn_cast_access  tests/warn_cast_access.c   1 OPTS ${CBW_OPT_LEVELS})
     add_cbw_test(warn_varsize_memcpy tests/warn_varsize_memcpy.c 1 OPTS ${CBW_OPT_LEVELS})
+    add_cbw_test(warn_early_return_cap tests/warn_early_return_cap.c 2 OPTS ${CBW_OPT_LEVELS})
+    add_cbw_test(warn_memchr       tests/warn_memchr.c       2 OPTS ${CBW_OPT_LEVELS})
 
     add_cbw_test(safe_const        tests/safe_const.c        0 OPTS ${CBW_OPT_LEVELS})
     add_cbw_test(safe_minus        tests/safe_minus.c        0 OPTS ${CBW_OPT_LEVELS})
