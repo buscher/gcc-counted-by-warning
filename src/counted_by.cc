@@ -950,9 +950,14 @@ void analyzer::build_guards()
            `C > len`, `C >= len`) still shows the author guarded the access —
            just not enough.  Mark it so the scanner can report such
            guarded-but-insufficient accesses even though no bound was raised;
-           truly unguarded accesses stay silent.  (`len == C` is deliberately
-           excluded: equality does prove len >= C, a bound this analysis
-           simply does not derive yet.)
+           truly unguarded accesses stay silent.  (`len == C` with C != 0 is
+           deliberately excluded: equality does prove len >= C, a bound this
+           analysis simply does not derive yet.)  The zero-check idiom
+           `len == 0` is the exception: its FALSE edge proves len != 0, hence
+           len >= 1 for unsigned lengths (the same assumption the `len != 0`
+           raise above relies on), and its TRUE edge proves len == 0, so any
+           access there is out of bounds — recording it as guarded makes such
+           accesses reportable instead of silent.
 
            The very same comparisons are exactly the ones whose FALSE edge
            proves a lower bound — the early-return idiom `if (len < C)
@@ -970,6 +975,9 @@ void analyzer::build_guards()
                 } else if (code == LE_EXPR) { /* len <= c */
                     cmp_seen = true;
                     false_raised = c + 1; /* false edge: len >= c + 1 */
+                } else if (code == EQ_EXPR && c == 0) { /* len == 0 */
+                    cmp_seen = true;
+                    false_raised = 1; /* false edge: len != 0 => len >= 1 */
                 }
             } else if (!len_on_lhs && TREE_CODE(lhs) == INTEGER_CST) {
                 unsigned HOST_WIDE_INT c = tree_to_uhwi(lhs);
@@ -979,6 +987,9 @@ void analyzer::build_guards()
                 } else if (code == GE_EXPR) { /* c >= len, i.e. len <= c */
                     cmp_seen = true;
                     false_raised = c + 1; /* false edge: len >= c + 1 */
+                } else if (code == EQ_EXPR && c == 0) { /* 0 == len */
+                    cmp_seen = true;
+                    false_raised = 1; /* false edge: len != 0 => len >= 1 */
                 }
             }
         }

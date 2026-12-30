@@ -43,6 +43,11 @@ the plugin warns when, at the point of the access, the guaranteed lower bound of
 | `ptr[2]`           | `if (len < 5)`        | ⚠ warn  | Same: `len` may be `0..4`, so `ptr[2]` may be out of bounds. |
 | `ptr[1]`           | `if (len < 2) return;`| ✅ ok   | The early return leaves `len >= 2` on the fall-through edge. |
 | `ptr[2]`           | `if (len < 2) return;`| ⚠ warn  | Fall-through proves `len >= 2`, but `ptr[2]` needs `len >= 3`. |
+| `ptr[1]`           | `if (len == 0) return;`| ⚠ warn | The zero-check leaves `len >= 1`; `ptr[1]` needs `len >= 2`. |
+| `ptr[4]`           | `assert(len >= 4)`    | ⚠ warn  | The surviving path proves `len >= 4`; `ptr[4]` needs `len >= 5`. |
+| `ptr[2] = v` (store) | `if (len >= 2)`     | ⚠ warn  | Stores are accesses too. |
+| `ptr[i]`           | `for (i = 0; i < len; i++)` | ✅ ok | The classic safe loop: `i < len` on every access. |
+| `ptr[i]`           | `for (i = 0; i <= len; i++)` | ⚠ warn | `i == len` gets through, one past the end. |
 | `ptr[2]`           | `if (len > 1 && len < 5)` | ⚠ warn | Only `len >= 2` is proven; `len == 2` leaves the index one past the end. |
 | 4-byte read at `ptr[0]` | `if (len > 0)`  | ⚠ warn  | The read spans `[0, 4)`; `len == 1..3` runs past the end. |
 
@@ -83,7 +88,11 @@ For each function it:
    (see below).  The very same comparisons also prove a lower bound on their
    **false** edge — the early-return idiom `if (len < C) return;` falls
    through with `len >= C` (and `if (len <= C) return;` with `len >= C + 1`)
-   — so that bound is recorded too and injected on the false edge.
+   — so that bound is recorded too and injected on the false edge.  The
+   zero-check idiom `len == 0` is treated the same way: its false edge proves
+   `len != 0`, hence `len >= 1` for unsigned lengths, while its true edge
+   proves `len == 0`, so any access there is reported instead of staying
+   silent.
 3. **Runs a forward "must" dataflow** over the CFG computing, per length field
    and per basic block, the largest lower bound on `len` that is guaranteed to
    hold there, and per guard-tracked variable index the strongest
@@ -233,7 +242,7 @@ There are two suites, covering both `counted_by` attribute forms:
 ctest --test-dir build --output-on-failure
 ```
 
-Verified: 108/108 cases on both GCC 16.2.1 (system installation) and GCC 17
+Verified: 138/138 cases on both GCC 16.2.1 (system installation) and GCC 17
 (source + build tree).
 
 ## Using the plugin
