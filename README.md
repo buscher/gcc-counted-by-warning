@@ -39,6 +39,12 @@ the plugin warns when, at the point of the access, the guaranteed lower bound of
 | `ptr[offset]`      | `if (len > offset)`   | ✅ ok   | Guard proves `offset < len`. |
 | 4-byte read at `ptr[offset]` | `if (len >= offset + 4)` | ✅ ok | Guard proves 4 elements of room — exactly what the read needs. |
 | 4-byte read at `ptr[offset]` | `if (len >= offset + 1)` | ⚠ warn | Guard proves only 1 element of room; the read reaches 4. |
+| `ptr[1]`           | `if (len < 5)`        | ⚠ warn  | The guard bounds `len` from above only; nothing proves `len >= 2`. |
+| `ptr[2]`           | `if (len < 5)`        | ⚠ warn  | Same: `len` may be `0..4`, so `ptr[2]` may be out of bounds. |
+| `ptr[1]`           | `if (len < 2) return;`| ✅ ok   | The early return leaves `len >= 2` on the fall-through edge. |
+| `ptr[2]`           | `if (len < 2) return;`| ⚠ warn  | Fall-through proves `len >= 2`, but `ptr[2]` needs `len >= 3`. |
+| `ptr[2]`           | `if (len > 1 && len < 5)` | ⚠ warn | Only `len >= 2` is proven; `len == 2` leaves the index one past the end. |
+| 4-byte read at `ptr[0]` | `if (len > 0)`  | ⚠ warn  | The read spans `[0, 4)`; `len == 1..3` runs past the end. |
 
 The analysis is intentionally **conservative**: anything it cannot decode is
 silently skipped, so it only ever reports *potential* problems (no false
@@ -65,14 +71,29 @@ For each function it:
    the pointer result.
 2. **Builds guards** from block-ending comparisons such as `len >= 2`,
    `len > 2`, `len != 0` (recording the lower bound they raise on the true
-   edge), and from comparisons between `len` and a variable index, including
+   edge), from comparisons between `len` and a variable index, including
    affine forms such as `len >= offset + 4` (recording on the true edge how
    many elements of room the guard guarantees between the index base and the
-   end of the buffer).
+   end of the buffer), and from range guards the optimizer folded into a
+   single wrap-around comparison (e.g. `len > 1 && len < 5` becomes
+   `len - 2 <= 2`, from which the bound `len >= 2` is recovered).  A
+   comparison of `len` against a constant that raises no bound (`len < 5`,
+   `len <= 5`, `5 > len`, ...) is still recorded — not as a bound, but as a
+   "guarded" marker so the access can be reported as guarded-but-insufficient
+   (see below).  The very same comparisons also prove a lower bound on their
+   **false** edge — the early-return idiom `if (len < C) return;` falls
+   through with `len >= C` (and `if (len <= C) return;` with `len >= C + 1`)
+   — so that bound is recorded too and injected on the false edge.
 3. **Runs a forward "must" dataflow** over the CFG computing, per length field
    and per basic block, the largest lower bound on `len` that is guaranteed to
    hold there, and per guard-tracked variable index the strongest
-   index/length relation (join = min over incoming edges).
+   index/length relation (join = min over incoming edges; a guard's bound is
+   injected only on the edge it actually proves — the true edge for
+   `len >= C`, the false edge for an early-return `len < C` guard).  Alongside
+   it, a per-block "guarded" flag propagates the guarded-but-insufficient
+   marker (join = or over incoming edges; a block-final comparison that raises
+   no bound injects it on its true edge, and it then flows onward so nested
+   guards still mark later accesses).
 4. **Decodes** the offset of every memory access rooted at an
    `.ACCESS_WITH_SIZE` result back into an index — a constant, `len + delta`
    (undoing `* elemsize`, conversions, and two's-complement wrap-around), or
@@ -85,11 +106,16 @@ For each function it:
    `__builtin___memcpy_chk` form at -O1); both shapes are recognised — for
    builtin calls the byte count is taken from the call's size argument.
 5. **Warns** (via `warning_at`, greppable prefix `counted-by-bounds:`) when the
-   index cannot be proven to satisfy `0 <= index < len` — for variable indices,
-   when the access reaches past the room its guard guarantees (e.g. a 4-byte
-   read under `len >= offset + 1`).  Accesses that run with no established
-   lower bound on `len` (unguarded) are deliberately not reported, to keep the
-   diagnostic signal high.
+   index cannot be proven to satisfy `0 <= index < len` — for constant
+   indices the whole accessed object is accounted for (a 4-byte read at
+   `ptr[0]` needs `len >= 4`, not merely `len >= 1`), and for variable
+   indices the access must fit in the room its guard guarantees (e.g. a
+   4-byte read under `len >= offset + 1`).  Accesses that run with no
+   established lower bound on `len` and without any guarding length
+   comparison (unguarded) are deliberately not reported, to keep the
+   diagnostic signal high; accesses that are guarded by a comparison which
+   raises no bound (`len < 5` and the like) *are* reported, as
+   guarded-but-insufficient.
 
 ## Building
 
@@ -207,7 +233,7 @@ There are two suites, covering both `counted_by` attribute forms:
 ctest --test-dir build --output-on-failure
 ```
 
-Verified: 96/96 cases on both GCC 16.2.1 (system installation) and GCC 17
+Verified: 108/108 cases on both GCC 16.2.1 (system installation) and GCC 17
 (source + build tree).
 
 ## Using the plugin
@@ -309,15 +335,22 @@ variable `counted_by_warning_PLUGIN` holds the absolute path of the installed
   function; there is no interprocedural reasoning about lengths.
 - **Simple guards only.**  Only straightforward comparisons at the end of a
   basic block are tracked: against constants (`len >= C`, `len > C`,
-  `len != 0`, `C < len`) and against a variable (or affine `var + C`) index
-  (`len >= offset`, `len > offset`, ...).  Complex control flow, loop-carried
+  `len != 0`, `C < len`, plus range guards the optimizer folded into
+  `(len - a) <= C`), against a variable (or affine `var + C`) index
+  (`len >= offset`, `len > offset`, ...), and — as a guarded-but-insufficient
+  marker rather than a bound — upper-bound-only comparisons (`len < C`,
+  `len <= C`, `C > len`, `C >= len`), whose **false** edge additionally proves
+  a lower bound (the early-return idiom `if (len < C) return;` yields
+  `len >= C` on the fall-through path).  Complex control flow, loop-carried
   bounds, or bounds established via function calls are not modelled (the
   access is then left un-warned).
 - **Unguarded accesses are silent.**  An access with no proven lower bound on
-  `len` (e.g. no `if (len >= C)` anywhere dominating it) is never reported,
-  even though `len` could be 0.  This avoids a flood of warnings on code that
-  proves lengths nonzero by other means (callers, helpers, loops); only
-  accesses whose bound is known but insufficient are flagged.
+  `len` and no guarding length comparison at all (e.g. no `if (len >= C)`
+  anywhere dominating it) is never reported, even though `len` could be 0.
+  This avoids a flood of warnings on code that proves lengths nonzero by other
+  means (callers, helpers, loops); accesses whose bound is known but
+  insufficient — and accesses guarded by a comparison that raises no bound
+  (`len < 5`) — are flagged instead.
 - **Recognised index shapes.**  Constant indices, `len + delta` (with `delta`
   a constant) and guard-tracked affine variable indices `base + delta` (e.g.
   `ptr[offset]` under `len >= offset + 4`) are decoded.  Other index

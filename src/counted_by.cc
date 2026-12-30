@@ -148,8 +148,11 @@ struct index_info {
 };
 
 /* A guard at the end of a block, relating the counted-by length to something
-   on the true edge: either a lower bound on the length, or a relation
-   between the length and a variable index. */
+   on either of its two edges: a lower bound on the true edge, a relation
+   between the length and a variable index on the true edge, a lower bound
+   proven on the false edge (the early-return idiom `if (len < C) return;`),
+   or (as a last resort) the mere presence of a comparison against the length
+   that raises no bound on either edge. */
 struct guard_rec {
     unsigned field_pos;            /* index into len_fields.  */
     unsigned HOST_WIDE_INT raised; /* guaranteed lower bound on true edge.  */
@@ -160,6 +163,18 @@ struct guard_rec {
        room between the index base `rel_var` and the end of the buffer. */
     tree rel_var;
     unsigned HOST_WIDE_INT rel_head;
+    /* True when the block-final comparison involves the length and a
+       constant but raises no lower bound (`len < C`, `len <= C`,
+       `C > len`, `C >= len`):  the access it guards is checked, just not
+       enough, so it may still be reported. */
+    bool cmp_seen;
+    /* Lower bound guaranteed on the FALSE edge (false_bb, 0 when the false
+       edge proves nothing).  An upper-bound-only comparison such as
+       `len <= C` is false exactly when len >= C + 1, so the fall-through
+       edge of an early-return guard `if (len < C) return;` carries the
+       lower bound C (resp. C + 1 for `<=`). */
+    unsigned HOST_WIDE_INT false_raised;
+    basic_block false_bb;
 };
 
 /* ------------------------------------------------------------------ */
@@ -370,21 +385,24 @@ static unsigned HOST_WIDE_INT ref_size_bytes(tree ref)
 }
 
 /* Decide whether an access with this index, this length lower bound, this
-   guard-proven index relation and this access size is potentially out of
-   bounds.  `lo` is the largest lower bound on `len` that the dataflow proved
-   at the access point (0 = nothing is known).  `relv` is the dataflow value
-   for a variable index (0 = nothing proven; otherwise relv - 1 is the number
-   of elements of guaranteed room between the index base and the end of the
-   buffer).  `size` is the access size in elements (>= 1).
+   guard-proven index relation, this access size and this "a length
+   comparison was seen" flag is potentially out of bounds.  `lo` is the
+   largest lower bound on `len` that the dataflow proved at the access point
+   (0 = nothing is known).  `relv` is the dataflow value for a variable index
+   (0 = nothing proven; otherwise relv - 1 is the number of elements of
+   guaranteed room between the index base and the end of the buffer).
+   `size` is the access size in elements (>= 1).  `cmp_seen` is set when a
+   block-final comparison against the length guards the access but raises no
+   lower bound (e.g. `len < 5`).
 
-   Accesses that run with no established lower bound (unguarded, lo == 0)
-   are deliberately NOT reported: in real code the length is usually proven
-   nonzero by means this simple analysis does not follow (callers, loops,
-   helper functions), and warning about every unguarded access would bury
-   the genuine problems. */
+   Accesses that run with no established lower bound and no such comparison
+   (unguarded, lo == 0 && !cmp_seen) are deliberately NOT reported: in real
+   code the length is usually proven nonzero by means this simple analysis
+   does not follow (callers, loops, helper functions), and warning about
+   every unguarded access would bury the genuine problems. */
 static bool should_warn(index_info idx, unsigned HOST_WIDE_INT lo,
                         unsigned HOST_WIDE_INT relv,
-                        unsigned HOST_WIDE_INT size)
+                        unsigned HOST_WIDE_INT size, bool cmp_seen)
 {
     if (idx.kind == IDX_VAR) {
         if (relv == 0) {
@@ -401,7 +419,12 @@ static bool should_warn(index_info idx, unsigned HOST_WIDE_INT lo,
     }
 
     if (lo == 0) {
-        return false;
+        /* No lower bound proven.  A length comparison that guards the access
+           anyway (cmp_seen) marks it as guarded-but-insufficient: the author
+           checked the length, but the check does not prove the access safe,
+           so a constant index may still run past the end.  Report those;
+           truly unguarded accesses stay silent. */
+        return cmp_seen && idx.kind == IDX_CONST && idx.value >= 0;
     }
 
     switch (idx.kind) {
@@ -410,7 +433,10 @@ static bool should_warn(index_info idx, unsigned HOST_WIDE_INT lo,
         if (c < 0) {
             return true;
         }
-        return lo <= (unsigned HOST_WIDE_INT)c;
+        /* The access reads elements [c, c + size); it is provably in bounds
+           exactly when len >= c + size.  For size == 1 this is the classic
+           `lo <= c` test. */
+        return lo < (unsigned HOST_WIDE_INT)c + size;
     }
     case IDX_LEN: {
         HOST_WIDE_INT d = idx.value;
@@ -518,10 +544,17 @@ namespace
         vec<tree> idx_vars{};
         hash_map<tree, unsigned> idx_pos;
         vec<unsigned HOST_WIDE_INT> rels{};
+        /* Per-block flag (indexed like bounds/rels): 1 once a block-final
+           comparison against a length that raises no lower bound has been
+           seen on some path reaching the block (OR-joined over the
+           predecessors; the guard's true edge injects the flag, which then
+           flows onward so nested guards still mark later accesses). */
+        vec<unsigned char> guard_seen{};
 
         void run();
 
         tree len_field_of_load(tree ssa);
+        tree len_plus_delta(tree val, HOST_WIDE_INT *delta, unsigned *prec);
         bool is_load_of_field(tree ssa, tree field);
         tree field_from_ref(tree ref);
         bool find_access_offset(tree ref, awss_info *info, tree *offset,
@@ -635,6 +668,68 @@ tree analyzer::len_field_of_load(tree ssa)
     return NULL_TREE;
 }
 
+/* If `val` computes `load(FIELD) + delta` for a registered counted-by length
+   field FIELD and an integer constant delta, return FIELD, store the signed
+   delta (two's-complement at the operand's precision) in *delta and the
+   precision in *prec, and return true.
+
+   This recognises the shape GCC leaves behind when it folds a range guard
+   such as `len > a && len < b` into a single comparison, e.g. at -O1/-O2
+   `len > 1 && len < 5` becomes `(len - 2) <= 2`, i.e. `load(len) + K <= C`
+   with K = -2 wrapped to the operand width.  Only `+`/`-` of a constant
+   against a (possibly converted) load of the length is recognised. */
+tree analyzer::len_plus_delta(tree val, HOST_WIDE_INT *delta, unsigned *prec)
+{
+    if (!val || !is_ssa_p(val)) {
+        return NULL_TREE;
+    }
+    gimple *stmt = SSA_NAME_DEF_STMT(val);
+    if (!stmt || !is_gimple_assign(stmt)) {
+        return NULL_TREE;
+    }
+    enum tree_code code = gimple_assign_rhs_code(stmt);
+    if (code != PLUS_EXPR && code != MINUS_EXPR) {
+        return NULL_TREE;
+    }
+    tree a = gimple_assign_rhs1(stmt);
+    tree b = gimple_assign_rhs2(stmt);
+    tree var = NULL_TREE;
+    tree cst = NULL_TREE;
+    if (TREE_CODE(a) == INTEGER_CST && is_ssa_p(b)) {
+        var = b;
+        cst = a;
+    } else if (TREE_CODE(b) == INTEGER_CST && is_ssa_p(a)) {
+        var = a;
+        cst = b;
+    } else {
+        return NULL_TREE;
+    }
+    if (code == MINUS_EXPR && var != a) {
+        return NULL_TREE; /* `constant - len` is not of the form len + delta. */
+    }
+    tree field = len_field_of_load(var);
+    if (!field) {
+        return NULL_TREE;
+    }
+    unsigned p = TYPE_PRECISION(TREE_TYPE(val));
+    if (p == 0 || p > (unsigned)HOST_BITS_PER_WIDE_INT) {
+        return NULL_TREE;
+    }
+    if (!tree_fits_uhwi_p(cst)) {
+        return NULL_TREE;
+    }
+    HOST_WIDE_INT s = interpret_signed(tree_to_uhwi(cst), p);
+    if (code == MINUS_EXPR) {
+        if (s == (HOST_WIDE_INT)HOST_WIDE_INT_MIN) {
+            return NULL_TREE; /* -(HOST_WIDE_INT_MIN) is not representable. */
+        }
+        s = -s;
+    }
+    *delta = s;
+    *prec = p;
+    return field;
+}
+
 /* Collect every .ACCESS_WITH_SIZE call in the function. */
 void analyzer::collect_awss()
 {
@@ -718,6 +813,32 @@ void analyzer::build_guards()
                 len_on_lhs = false;
             }
         }
+        /* Folded range guard: GCC folds `len > a && len < b` (and similar
+           double comparisons) into a single test of `(len - a)` against a
+           constant, e.g. `len > 1 && len < 5` becomes `len - 2 <= 2`.  The
+           operand is then not a plain load of the length; recognise the
+           `load(len) + delta` shape so the bound hidden in the folded form
+           is not lost. */
+        bool folded = false;
+        HOST_WIDE_INT fold_delta = 0;
+        unsigned fold_prec = 0;
+        tree fold_val = NULL_TREE;
+        if (!len_field && is_ssa_p(lhs)) {
+            len_field = len_plus_delta(lhs, &fold_delta, &fold_prec);
+            if (len_field) {
+                len_on_lhs = true;
+                folded = true;
+                fold_val = lhs;
+            }
+        }
+        if (!len_field && is_ssa_p(rhs)) {
+            len_field = len_plus_delta(rhs, &fold_delta, &fold_prec);
+            if (len_field) {
+                len_on_lhs = false;
+                folded = true;
+                fold_val = rhs;
+            }
+        }
         if (!len_field) {
             continue;
         }
@@ -746,6 +867,44 @@ void analyzer::build_guards()
             } /* c < len => len >= c+1 */
         }
 
+        /* Folded form `(len + delta) <op> C` with delta < 0 (write a =
+           -delta, so the tested value is `len - a`):  for len < a the
+           wrapped value `len - a` is >= 2^prec - a, so the comparison can
+           hold on the true edge for a small len only if C + a stays below
+           2^prec.  When that is checkable, the true edge proves len >= a:
+
+             (len - a) <= C   (len on the lhs)  =>  len >= a  if C < 2^prec - a
+             (len - a) <  C   (len on the lhs)  =>  len >= a  if C <= 2^prec - a
+             C >= (len - a)   (len on the rhs)  =>  same as the <= form
+             C >  (len - a)   (len on the rhs)  =>  same as the <  form
+
+           (`C < (len - a)` is deliberately NOT used: for len < a the wrapped
+           value also satisfies it, so it proves nothing.  The wrap-around
+           reasoning requires unsigned arithmetic — signed arithmetic never
+           wraps (overflow is UB) — so the operand must be unsigned.
+           64-bit lengths and other operators are left alone: no raise,
+           stay silent.) */
+        if (folded && !have) {
+            bool ok_order = len_on_lhs ? (code == LE_EXPR || code == LT_EXPR)
+                                       : (code == GE_EXPR || code == GT_EXPR);
+            bool strict = (len_on_lhs && code == LT_EXPR) ||
+                          (!len_on_lhs && code == GT_EXPR);
+            tree cst = len_on_lhs ? rhs : lhs;
+            if (ok_order && fold_prec > 0 && fold_prec < 64 && fold_delta < 0 &&
+                TREE_CODE(cst) == INTEGER_CST &&
+                TYPE_UNSIGNED(TREE_TYPE(fold_val))) {
+                unsigned HOST_WIDE_INT a =
+                    (unsigned HOST_WIDE_INT)(-fold_delta);
+                unsigned HOST_WIDE_INT c = tree_to_uhwi(cst);
+                unsigned HOST_WIDE_INT mod = ((unsigned HOST_WIDE_INT)1)
+                                             << fold_prec;
+                if (strict ? c <= mod - a : c < mod - a) {
+                    raised = a;
+                    have = true;
+                }
+            }
+        }
+
         /* A comparison between the length and a variable index constrains the
            index relative to the length on the true edge.  Only relations that
            bound the index from above are useful (the other comparisons prove
@@ -764,7 +923,11 @@ void analyzer::build_guards()
            operand orders appear. */
         tree rel_var = NULL_TREE;
         unsigned HOST_WIDE_INT rel_head = 0;
-        if (!have) {
+        /* Skipped for folded operands: the rel_head formula below assumes a
+           plain load of the length on the other side, which `len + delta`
+           invalidates; recording nothing there keeps the analysis silent
+           (the safe default) rather than wrong. */
+        if (!have && !folded) {
             tree other = len_on_lhs ? rhs : lhs;
             bool strict = (len_on_lhs && code == GT_EXPR) ||
                           (!len_on_lhs && code == LT_EXPR);
@@ -782,15 +945,57 @@ void analyzer::build_guards()
                 }
             }
         }
-        if (!have && !rel_var) {
+        /* A block-final comparison of the length against a constant that
+           raises no lower bound on the true edge (`len < C`, `len <= C`,
+           `C > len`, `C >= len`) still shows the author guarded the access —
+           just not enough.  Mark it so the scanner can report such
+           guarded-but-insufficient accesses even though no bound was raised;
+           truly unguarded accesses stay silent.  (`len == C` is deliberately
+           excluded: equality does prove len >= C, a bound this analysis
+           simply does not derive yet.)
+
+           The very same comparisons are exactly the ones whose FALSE edge
+           proves a lower bound — the early-return idiom `if (len < C)
+           return;` falls through with len >= C, and `if (len <= C) return;`
+           with len >= C + 1.  Record that bound too (false_raised below), so
+           an access reached via the false edge is checked against it. */
+        bool cmp_seen = false;
+        unsigned HOST_WIDE_INT false_raised = 0;
+        if (!have && !rel_var && !folded) {
+            if (len_on_lhs && TREE_CODE(rhs) == INTEGER_CST) {
+                unsigned HOST_WIDE_INT c = tree_to_uhwi(rhs);
+                if (code == LT_EXPR) { /* len < c */
+                    cmp_seen = true;
+                    false_raised = c;         /* false edge: len >= c */
+                } else if (code == LE_EXPR) { /* len <= c */
+                    cmp_seen = true;
+                    false_raised = c + 1; /* false edge: len >= c + 1 */
+                }
+            } else if (!len_on_lhs && TREE_CODE(lhs) == INTEGER_CST) {
+                unsigned HOST_WIDE_INT c = tree_to_uhwi(lhs);
+                if (code == GT_EXPR) { /* c > len, i.e. len < c */
+                    cmp_seen = true;
+                    false_raised = c;         /* false edge: len >= c */
+                } else if (code == GE_EXPR) { /* c >= len, i.e. len <= c */
+                    cmp_seen = true;
+                    false_raised = c + 1; /* false edge: len >= c + 1 */
+                }
+            }
+        }
+        if (!have && !rel_var && !cmp_seen) {
             continue;
         }
 
-        /* Determine the true successor. */
+        /* Determine the true and false successors. */
         basic_block true_bb = NULL;
+        basic_block false_bb = NULL;
         FOR_EACH_EDGE(e, ei, bb->succs)
-        if (e->flags & EDGE_TRUE_VALUE) {
-            true_bb = e->dest;
+        {
+            if (e->flags & EDGE_TRUE_VALUE) {
+                true_bb = e->dest;
+            } else if (e->flags & EDGE_FALSE_VALUE) {
+                false_bb = e->dest;
+            }
         }
         if (!true_bb) {
             continue;
@@ -803,6 +1008,9 @@ void analyzer::build_guards()
         g.true_bb = true_bb;
         g.rel_var = rel_var;
         g.rel_head = rel_head;
+        g.cmp_seen = cmp_seen;
+        g.false_raised = false_raised;
+        g.false_bb = false_bb;
         guard.put(bb, g);
     }
 }
@@ -838,6 +1046,14 @@ void analyzer::run_dataflow()
         rels[i] = 0;
     }
 
+    /* create() only reserves capacity and safe_grow() leaves the new
+       elements uninitialized, so zero them explicitly, as above. */
+    guard_seen.create(nb);
+    guard_seen.safe_grow(nb, true);
+    for (unsigned i = 0; i < guard_seen.length(); i++) {
+        guard_seen[i] = 0;
+    }
+
     bool changed = true;
     int iter = 0;
     while (changed && iter++ < 64) {
@@ -858,9 +1074,20 @@ void analyzer::run_dataflow()
                     unsigned HOST_WIDE_INT contrib =
                         pi_p ? bounds[*pi_p * nfields + f] : 0;
                     guard_rec *g = guard.get(p);
-                    if (g && g->field_pos == f && g->true_bb == bb) {
-                        if (g->raised > contrib) {
-                            contrib = g->raised;
+                    if (g && g->field_pos == f) {
+                        /* A guard's bound applies to the specific edge that
+                           leads into bb: the true edge carries `raised`, the
+                           false edge carries `false_raised`.  A conditional
+                           block's two successors are distinct, so at most one
+                           of the two tests can hold. */
+                        if (g->true_bb == bb) {
+                            if (g->raised > contrib) {
+                                contrib = g->raised;
+                            }
+                        } else if (g->false_bb == bb) {
+                            if (g->false_raised > contrib) {
+                                contrib = g->false_raised;
+                            }
                         }
                     }
                     if (first || contrib < best) {
@@ -914,6 +1141,31 @@ void analyzer::run_dataflow()
                     cur = best;
                     changed = true;
                 }
+            }
+
+            /* "A length comparison was seen" flag: OR-join over the incoming
+               edges.  A predecessor whose block-final comparison involves
+               the length and a constant but raises no lower bound injects
+               the flag on its true edge; the flag then flows onward through
+               every edge, so nested guards still mark later accesses. */
+            unsigned char cs = 0;
+            FOR_EACH_EDGE(e, ei, bb->preds)
+            {
+                basic_block p = e->src;
+                unsigned *pi_p = bb_pos.get(p);
+                unsigned char pseen = pi_p ? guard_seen[*pi_p] : 0;
+                guard_rec *g = guard.get(p);
+                if (g && g->cmp_seen && (e->flags & EDGE_TRUE_VALUE)) {
+                    pseen = 1;
+                }
+                if (pseen) {
+                    cs = 1;
+                    break;
+                }
+            }
+            if (cs != guard_seen[bi]) {
+                guard_seen[bi] = cs;
+                changed = true;
             }
         }
     }
@@ -1221,11 +1473,12 @@ bool analyzer::report_access(gimple *stmt, unsigned bi, const awss_info &info,
     unsigned nfields = len_fields.length();
     unsigned pos = *field_pos.get(info.len_field);
     unsigned HOST_WIDE_INT lo = bounds[bi * nfields + pos];
+    bool cmp_seen = guard_seen[bi] != 0;
     unsigned HOST_WIDE_INT relv = 0;
     if (idx.kind == IDX_VAR) {
         relv = rels[bi * idx_vars.length() + idx.var_pos];
     }
-    if (!should_warn(idx, lo, relv, size)) {
+    if (!should_warn(idx, lo, relv, size, cmp_seen)) {
         return false;
     }
 
@@ -1240,13 +1493,28 @@ bool analyzer::report_access(gimple *stmt, unsigned bi, const awss_info &info,
                        "counted-by-bounds: negative index %wd is always "
                        "out of bounds for counted-by length %qD",
                        (HOST_WIDE_INT)idx.value, info.len_field);
-        } else {
+        } else if (lo == 0) {
+            /* Guarded-but-insufficient: a length comparison was seen (the
+               dataflow only gets here with cmp_seen when lo == 0). */
+            warning_at(loc, 0,
+                       "counted-by-bounds: index %wd may be out of bounds: "
+                       "the guard on counted-by length %qD does not prove "
+                       "it is at least %wu",
+                       (HOST_WIDE_INT)idx.value, info.len_field,
+                       (unsigned HOST_WIDE_INT)idx.value + size);
+        } else if (size == 1) {
             warning_at(loc, 0,
                        "counted-by-bounds: index %wd may be out of "
                        "bounds: "
                        "counted-by length %qD is only known to be "
                        "at least %wu",
                        (HOST_WIDE_INT)idx.value, info.len_field, lo);
+        } else {
+            warning_at(loc, 0,
+                       "counted-by-bounds: %wu-element access at index %wd "
+                       "may be out of bounds: counted-by length %qD is only "
+                       "known to be at least %wu",
+                       size, (HOST_WIDE_INT)idx.value, info.len_field, lo);
         }
     } else if (idx.kind == IDX_VAR) {
         unsigned HOST_WIDE_INT room = relv ? relv - 1 : 0;
