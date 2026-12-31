@@ -105,7 +105,9 @@ For each function it:
    guard, which cap `size` on their **false** edge) the strongest proven cap
    (join = min over incoming edges; a guard's bound is injected only on the
    edge it actually proves — the true edge for `len >= C`, the false edge for
-   an early-return `len < C` guard).  Alongside
+   an early-return `len < C` guard, and likewise the edge that holds for an
+   index relation: the true edge for `len >= offset`, the false edge for a
+   break guard `offset >= len`).  Alongside
    it, a per-block "guarded" flag propagates the guarded-but-insufficient
    marker (join = or over incoming edges; a block-final comparison that raises
    no bound injects it on its true edge, and it then flows onward so nested
@@ -263,7 +265,7 @@ There are two suites, covering both `counted_by` attribute forms:
 ctest --test-dir build --output-on-failure
 ```
 
-Verified: 156/156 cases on both GCC 16.2.1 (system installation) and GCC 17
+Verified: 162/162 cases on both GCC 16.2.1 (system installation) and GCC 17
 (source + build tree) — including the sanitizer regression cases compiled
 with `-fsanitize=address,undefined` at every optimization level.
 
@@ -375,7 +377,11 @@ variable `counted_by_warning_PLUGIN` holds the absolute path of the installed
   basic block are tracked: against constants (`len >= C`, `len > C`,
   `len != 0`, `C < len`, plus range guards the optimizer folded into
   `(len - a) <= C`), against a variable (or affine `var + C`) index
-  (`len >= offset`, `len > offset`, ...), and — as a guarded-but-insufficient
+  (`len >= offset`, `len > offset`, ...; the negated forms `offset >= len`,
+  `offset > len`, `len < offset`, `len <= offset` prove the index relation on
+  their **false** edge instead — the break-guard idiom `if (i >= len) break;`
+  leaves the loop body with `i + 1 <= len` proven), and — as a
+  guarded-but-insufficient
   marker rather than a bound — upper-bound-only comparisons (`len < C`,
   `len <= C`, `C > len`, `C >= len`), whose **false** edge additionally proves
   a lower bound (the early-return idiom `if (len < C) return;` yields

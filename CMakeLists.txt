@@ -444,6 +444,7 @@ if(CBW_RUN_TESTS)
     add_cbw_test(warn_store          tests/warn_store.c          1 OPTS ${CBW_OPT_LEVELS})
     add_cbw_test(warn_memcpy_size    tests/warn_memcpy_size.c    1 OPTS ${CBW_OPT_LEVELS})
     add_cbw_test(warn_loop_off_by_one tests/warn_loop_off_by_one.c 1 OPTS ${CBW_OPT_LEVELS})
+    add_cbw_test(warn_loop_break_guard tests/warn_loop_break_guard.c 1 OPTS ${CBW_OPT_LEVELS})
     add_cbw_test(warn_cast_access  tests/warn_cast_access.c   1 OPTS ${CBW_OPT_LEVELS})
     add_cbw_test(warn_varsize_memcpy tests/warn_varsize_memcpy.c 1 OPTS ${CBW_OPT_LEVELS})
     add_cbw_test(warn_early_return_cap tests/warn_early_return_cap.c 2 OPTS ${CBW_OPT_LEVELS})
@@ -459,6 +460,7 @@ if(CBW_RUN_TESTS)
     add_cbw_test(safe_trim         tests/safe_trim.c         0 OPTS ${CBW_OPT_LEVELS})
     add_cbw_test(safe_u32read      tests/safe_u32read.c      0 OPTS ${CBW_OPT_LEVELS})
     add_cbw_test(safe_loop         tests/safe_loop.c         0 OPTS ${CBW_OPT_LEVELS})
+    add_cbw_test(safe_or_chain     tests/safe_or_chain.c     0 OPTS ${CBW_OPT_LEVELS})
 
     # Sanitizer regression: with -fsanitize=address,undefined the compiler
     # reshapes index handling (duplicated SSA index names, .UBSAN_CHECK_ADD

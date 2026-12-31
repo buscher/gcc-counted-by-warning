@@ -176,6 +176,14 @@ struct guard_rec {
        lower bound C (resp. C + 1 for `<=`). */
     unsigned HOST_WIDE_INT false_raised;
     basic_block false_bb;
+    /* Variable-index relation proven on the FALSE edge (rel_var_false ==
+       NULL_TREE when the false edge proves no index relation):  the
+       negation of an upper-bound test, e.g. the break-guard idiom
+       `if (idx >= len) break;` falls through with idx < len, proving
+       rel_var_false + rel_head_false <= len with the same meaning of
+       rel_head as the true-edge relation above. */
+    tree rel_var_false;
+    unsigned HOST_WIDE_INT rel_head_false;
 };
 
 /* A block-final comparison that does not involve the length but bounds one
@@ -1027,6 +1035,44 @@ void analyzer::build_guards()
                 }
             }
         }
+        /* The negation of the four comparisons above bounds the index on the
+           FALSE edge — the break-guard idiom `if (idx >= len) break;` falls
+           through with idx < len:
+
+             len <  idx   ->  false edge: idx <= len   (weak)
+             len <= idx   ->  false edge: idx <  len   (strict)
+             idx >  len   ->  false edge: idx <= len   (weak)
+             idx >= len   ->  false edge: idx <  len   (strict)
+
+           (The true edge of these proves idx >= len, which says nothing
+           about validity.)  Record the relation for the false successor so
+           accesses reached via the fall-through edge are judged against it;
+           same affine decomposition and same rel_head meaning as the true
+           edge.  When `have` raised a lower bound the other operand is a
+           constant, so the is_ssa_p test below simply fails and nothing is
+           recorded — the two relations never overlap. */
+        tree rel_var_false = NULL_TREE;
+        unsigned HOST_WIDE_INT rel_head_false = 0;
+        if (!folded) {
+            tree other = len_on_lhs ? rhs : lhs;
+            bool bounds_index_false =
+                (len_on_lhs && (code == LT_EXPR || code == LE_EXPR)) ||
+                (!len_on_lhs && (code == GT_EXPR || code == GE_EXPR));
+            bool strict_false = (len_on_lhs && code == LE_EXPR) ||
+                                (!len_on_lhs && code == GE_EXPR);
+            tree base = NULL_TREE;
+            HOST_WIDE_INT d = 0;
+            if (bounds_index_false && is_ssa_p(other) &&
+                decompose_index_expr(other, &base, &d) && d >= 0) {
+                rel_var_false = base;
+                rel_head_false =
+                    (unsigned HOST_WIDE_INT)d + (strict_false ? 1 : 0);
+                if (!idx_pos.get(rel_var_false)) {
+                    idx_pos.put(rel_var_false, idx_vars.length());
+                    idx_vars.safe_push(rel_var_false);
+                }
+            }
+        }
         /* A block-final comparison of the length against a constant that
            raises no lower bound on the true edge (`len < C`, `len <= C`,
            `C > len`, `C >= len`) still shows the author guarded the access —
@@ -1075,7 +1121,7 @@ void analyzer::build_guards()
                 }
             }
         }
-        if (!have && !rel_var && !cmp_seen) {
+        if (!have && !rel_var && !rel_var_false && !cmp_seen) {
             continue;
         }
 
@@ -1104,6 +1150,8 @@ void analyzer::build_guards()
         g.cmp_seen = cmp_seen;
         g.false_raised = false_raised;
         g.false_bb = false_bb;
+        g.rel_var_false = rel_var_false;
+        g.rel_head_false = rel_head_false;
         guard.put(bb, g);
     }
 }
@@ -1328,12 +1376,13 @@ void analyzer::run_dataflow()
             }
 
             /* Same "must" dataflow for the index/length relations.  A guard on
-               a predecessor proves its relation on the true edge regardless of
-               the predecessor's own state (so the stronger of the two wins
-               there); elsewhere the predecessor's relation flows through.  The
-               meet over predecessors is the weakest relation proven on all
-               incoming edges (more guaranteed room = stronger = larger value).
-             */
+               a predecessor proves its relation on the edge it holds for —
+               the true edge, or the false edge for the break-guard
+               comparisons — regardless of the predecessor's own state (so the
+               stronger of the two wins there); elsewhere the predecessor's
+               relation flows through.  The meet over predecessors is the
+               weakest relation proven on all incoming edges (more guaranteed
+               room = stronger = larger value). */
             for (unsigned j = 0; j < nidx; j++) {
                 unsigned HOST_WIDE_INT best = 0;
                 bool first = true;
@@ -1346,6 +1395,13 @@ void analyzer::run_dataflow()
                     guard_rec *g = guard.get(p);
                     if (g && g->rel_var == idx_vars[j] && g->true_bb == bb) {
                         unsigned HOST_WIDE_INT gval = g->rel_head + 1;
+                        if (gval > contrib) {
+                            contrib = gval;
+                        }
+                    }
+                    if (g && g->rel_var_false == idx_vars[j] &&
+                        g->false_bb == bb) {
+                        unsigned HOST_WIDE_INT gval = g->rel_head_false + 1;
                         if (gval > contrib) {
                             contrib = gval;
                         }
