@@ -1,7 +1,7 @@
 #include <stdint.h>
 
 struct buffer {
-    char *ptr __attribute__((counted_by(len)));
+    uint8_t *ptr __attribute__((counted_by(len)));
     uint32_t len;
 };
 

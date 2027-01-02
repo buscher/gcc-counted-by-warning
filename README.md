@@ -263,11 +263,16 @@ There are two suites, covering both `counted_by` attribute forms:
 - `tests/fam/*.c` — `counted_by` on **flexible-array members** (CTest names
   are prefixed `fam_`).
 
+Test buffers use `uint8_t *` where the contents are consumed numerically
+(summed, stored, returned as values) and `char *` where they are text or an
+opaque byte blob (compared against character literals, scanned with
+`memchr`, compared with `memcmp`, copied with `memcpy`, or type-punned).
+
 ```sh
 ctest --test-dir build --output-on-failure
 ```
 
-Verified: 171/171 cases on both GCC 16.2.1 (system installation) and GCC 17
+Verified: 177/177 cases on both GCC 16.2.1 (system installation) and GCC 17
 (source + build tree) — including the sanitizer regression cases compiled
 with `-fsanitize=address,undefined` at every optimization level, the
 optimization-level-dependent `inlining_gap` cases, and the two-buffer

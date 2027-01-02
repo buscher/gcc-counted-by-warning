@@ -445,6 +445,10 @@ if(CBW_RUN_TESTS)
     add_cbw_test(warn_memcpy_size    tests/warn_memcpy_size.c    1 OPTS ${CBW_OPT_LEVELS})
     add_cbw_test(warn_loop_off_by_one tests/warn_loop_off_by_one.c 1 OPTS ${CBW_OPT_LEVELS})
     add_cbw_test(warn_loop_break_guard tests/warn_loop_break_guard.c 1 OPTS ${CBW_OPT_LEVELS})
+    # Strided loop (i += 2): ptr[i] stays in bounds (guard covers it),
+    # ptr[i + 1] reaches past the guard on the final iteration.
+    add_cbw_test(safe_loop_step2 tests/safe_loop_step2.c 0 OPTS ${CBW_OPT_LEVELS})
+    add_cbw_test(warn_loop_step_plus_one tests/warn_loop_step_plus_one.c 1 OPTS ${CBW_OPT_LEVELS})
     add_cbw_test(warn_cast_access  tests/warn_cast_access.c   1 OPTS ${CBW_OPT_LEVELS})
     add_cbw_test(warn_varsize_memcpy tests/warn_varsize_memcpy.c 1 OPTS ${CBW_OPT_LEVELS})
     add_cbw_test(warn_early_return_cap tests/warn_early_return_cap.c 2 OPTS ${CBW_OPT_LEVELS})
