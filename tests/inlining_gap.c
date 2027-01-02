@@ -21,7 +21,12 @@ struct buffer {
 
    Verified identical on GCC 16 and GCC 17.  Expected: 0 warnings at
    -O0/-O1 (registered as inlining_gap_silent), 1 at -O2 (registered as
-   inlining_gap_reported). */
+   inlining_gap_reported).
+
+   Note: under `-fsanitize=address,undefined` the early inliner keeps the
+   helper as a call even at -O2 (sanitizer instrumentation changes the
+   inlining decision), so a sanitized -O2 build is silent here too.  That
+   is inliner behaviour, not a difference in the plugin's verdicts. */
 uint8_t read_u8(struct buffer *b)
 {
     return b->ptr[2];

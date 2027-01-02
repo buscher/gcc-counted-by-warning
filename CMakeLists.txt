@@ -462,6 +462,13 @@ if(CBW_RUN_TESTS)
     add_cbw_test(safe_loop         tests/safe_loop.c         0 OPTS ${CBW_OPT_LEVELS})
     add_cbw_test(safe_or_chain     tests/safe_or_chain.c     0 OPTS ${CBW_OPT_LEVELS})
 
+    # Two counted-by buffers in one function: the guarded-but-insufficient
+    # flag is scoped per length field, so a guard on one length never marks
+    # accesses of the other as checked (warn case: the guarded p access
+    # still reports; the unguarded q access stays silent).
+    add_cbw_test(safe_two_fields   tests/safe_two_fields.c   0 OPTS ${CBW_OPT_LEVELS})
+    add_cbw_test(warn_two_fields   tests/warn_two_fields.c   1 OPTS ${CBW_OPT_LEVELS})
+
     # Interprocedural guard / inlining gap (tests/inlining_gap.c): the guard
     # `len >= 2` lives in the caller, the off-by-one ptr[2] access in a
     # helper.  Detection depends on whether the helper was inlined before the

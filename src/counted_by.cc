@@ -465,8 +465,9 @@ static unsigned HOST_WIDE_INT ref_size_bytes(tree ref)
    (0 = nothing proven; otherwise relv - 1 is the number of elements of
    guaranteed room between the index base and the end of the buffer).
    `size` is the access size in elements (>= 1).  `cmp_seen` is set when a
-   block-final comparison against the length guards the access but raises no
-   lower bound (e.g. `len < 5`).
+   block-final comparison against THIS length field guards the access but
+   raises no lower bound (e.g. `len < 5`); it is scoped per field, so a
+   comparison on a different length can never set it.
 
    Accesses that run with no established lower bound and no such comparison
    (unguarded, lo == 0 && !cmp_seen) are deliberately NOT reported: in real
@@ -618,11 +619,14 @@ namespace
         vec<tree> idx_vars{};
         hash_map<tree, unsigned> idx_pos;
         vec<unsigned HOST_WIDE_INT> rels{};
-        /* Per-block flag (indexed like bounds/rels): 1 once a block-final
-           comparison against a length that raises no lower bound has been
-           seen on some path reaching the block (OR-joined over the
-           predecessors; the guard's true edge injects the flag, which then
-           flows onward so nested guards still mark later accesses). */
+        /* Per-block, per-length-field flag (indexed bi * nfields + f like
+           bounds): 1 once a block-final comparison against THAT length field
+           which raises no lower bound has been seen on some path reaching the
+           block (OR-joined over the predecessors; the guard's true edge
+           injects the flag, which then flows onward so nested guards still
+           mark later accesses).  Scoped per field so a guarded-but-
+           insufficient comparison on one length can never mark an unguarded
+           access of a different length as checked. */
         vec<unsigned char> guard_seen{};
 
         /* Variables bounded from above by a block-final comparison that does
@@ -1318,8 +1322,8 @@ void analyzer::run_dataflow()
 
     /* create() only reserves capacity and safe_grow() leaves the new
        elements uninitialized, so zero them explicitly, as above. */
-    guard_seen.create(nb);
-    guard_seen.safe_grow(nb, true);
+    guard_seen.create(nb * nfields);
+    guard_seen.safe_grow(nb * nfields, true);
     for (unsigned i = 0; i < guard_seen.length(); i++) {
         guard_seen[i] = 0;
     }
@@ -1464,29 +1468,35 @@ void analyzer::run_dataflow()
                 }
             }
 
-            /* "A length comparison was seen" flag: OR-join over the incoming
-               edges.  A predecessor whose block-final comparison involves
-               the length and a constant but raises no lower bound injects
-               the flag on its true edge; the flag then flows onward through
-               every edge, so nested guards still mark later accesses. */
-            unsigned char cs = 0;
-            FOR_EACH_EDGE(e, ei, bb->preds)
-            {
-                basic_block p = e->src;
-                unsigned *pi_p = bb_pos.get(p);
-                unsigned char pseen = pi_p ? guard_seen[*pi_p] : 0;
-                guard_rec *g = guard.get(p);
-                if (g && g->cmp_seen && (e->flags & EDGE_TRUE_VALUE)) {
-                    pseen = 1;
+            /* "A length comparison was seen" flag, per length field: OR-join
+               over the incoming edges.  A predecessor whose block-final
+               comparison involves THIS length and a constant but raises no
+               lower bound injects the flag on its true edge; the flag then
+               flows onward through every edge, so nested guards still mark
+               later accesses.  Scoping per field keeps a guard on one length
+               from marking accesses of another length as checked. */
+            for (unsigned f = 0; f < nfields; f++) {
+                unsigned char cs = 0;
+                FOR_EACH_EDGE(e, ei, bb->preds)
+                {
+                    basic_block p = e->src;
+                    unsigned *pi_p = bb_pos.get(p);
+                    unsigned char pseen =
+                        pi_p ? guard_seen[*pi_p * nfields + f] : 0;
+                    guard_rec *g = guard.get(p);
+                    if (g && g->cmp_seen && g->field_pos == f &&
+                        (e->flags & EDGE_TRUE_VALUE)) {
+                        pseen = 1;
+                    }
+                    if (pseen) {
+                        cs = 1;
+                        break;
+                    }
                 }
-                if (pseen) {
-                    cs = 1;
-                    break;
+                if (cs != guard_seen[bi * nfields + f]) {
+                    guard_seen[bi * nfields + f] = cs;
+                    changed = true;
                 }
-            }
-            if (cs != guard_seen[bi]) {
-                guard_seen[bi] = cs;
-                changed = true;
             }
         }
     }
@@ -1813,7 +1823,7 @@ bool analyzer::report_access(gimple *stmt, unsigned bi, const awss_info &info,
     unsigned nfields = len_fields.length();
     unsigned pos = *field_pos.get(info.len_field);
     unsigned HOST_WIDE_INT lo = bounds[bi * nfields + pos];
-    bool cmp_seen = guard_seen[bi] != 0;
+    bool cmp_seen = guard_seen[bi * nfields + pos] != 0;
     unsigned HOST_WIDE_INT relv = 0;
     if (idx.kind == IDX_VAR) {
         relv = rels[bi * idx_vars.length() + idx.var_pos];

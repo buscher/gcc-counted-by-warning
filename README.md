@@ -108,10 +108,12 @@ For each function it:
    an early-return `len < C` guard, and likewise the edge that holds for an
    index relation: the true edge for `len >= offset`, the false edge for a
    break guard `offset >= len`).  Alongside
-   it, a per-block "guarded" flag propagates the guarded-but-insufficient
-   marker (join = or over incoming edges; a block-final comparison that raises
-   no bound injects it on its true edge, and it then flows onward so nested
-   guards still mark later accesses).
+   it, a per-block, per-length-field "guarded" flag propagates the
+   guarded-but-insufficient marker (join = or over incoming edges; a
+   block-final comparison that raises no bound injects it on its true edge,
+   and it then flows onward so nested guards still mark later accesses; the
+   per-field scoping keeps a guard on one length from marking accesses of a
+   different length as checked).
 4. **Decodes** the offset of every memory access rooted at an
    `.ACCESS_WITH_SIZE` result back into an index — a constant, `len + delta`
    (undoing `* elemsize`, conversions, and two's-complement wrap-around), or
@@ -265,10 +267,11 @@ There are two suites, covering both `counted_by` attribute forms:
 ctest --test-dir build --output-on-failure
 ```
 
-Verified: 165/165 cases on both GCC 16.2.1 (system installation) and GCC 17
+Verified: 171/171 cases on both GCC 16.2.1 (system installation) and GCC 17
 (source + build tree) — including the sanitizer regression cases compiled
-with `-fsanitize=address,undefined` at every optimization level, and the
-optimization-level-dependent `inlining_gap` cases.
+with `-fsanitize=address,undefined` at every optimization level, the
+optimization-level-dependent `inlining_gap` cases, and the two-buffer
+`two_fields` cases that pin the per-field scoping of the guarded flag.
 
 ## Using the plugin
 
