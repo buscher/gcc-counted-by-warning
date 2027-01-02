@@ -265,9 +265,10 @@ There are two suites, covering both `counted_by` attribute forms:
 ctest --test-dir build --output-on-failure
 ```
 
-Verified: 162/162 cases on both GCC 16.2.1 (system installation) and GCC 17
+Verified: 165/165 cases on both GCC 16.2.1 (system installation) and GCC 17
 (source + build tree) — including the sanitizer regression cases compiled
-with `-fsanitize=address,undefined` at every optimization level.
+with `-fsanitize=address,undefined` at every optimization level, and the
+optimization-level-dependent `inlining_gap` cases.
 
 ## Using the plugin
 
@@ -372,7 +373,12 @@ variable `counted_by_warning_PLUGIN` holds the absolute path of the installed
   time), before the plugin's check gets to run.  Rebuild the plugin when you
   switch GCC majors.
 - **Single-function, intra-procedural.**  Bounds are propagated only within one
-  function; there is no interprocedural reasoning about lengths.
+  function; there is no interprocedural reasoning about lengths.  A guard in a
+  caller only connects to an access in a callee when the optimizer has already
+  inlined the callee by the time the analysis pass runs (anchored right after
+  early inlining): typically true from -O2 up, not at -O0/-O1 — so whether such
+  a case is reported depends on the optimization level.
+  `tests/inlining_gap.c` pins the current behaviour at every level.
 - **Simple guards only.**  Only straightforward comparisons at the end of a
   basic block are tracked: against constants (`len >= C`, `len > C`,
   `len != 0`, `C < len`, plus range guards the optimizer folded into

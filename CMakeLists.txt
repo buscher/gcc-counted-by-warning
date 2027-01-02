@@ -462,6 +462,16 @@ if(CBW_RUN_TESTS)
     add_cbw_test(safe_loop         tests/safe_loop.c         0 OPTS ${CBW_OPT_LEVELS})
     add_cbw_test(safe_or_chain     tests/safe_or_chain.c     0 OPTS ${CBW_OPT_LEVELS})
 
+    # Interprocedural guard / inlining gap (tests/inlining_gap.c): the guard
+    # `len >= 2` lives in the caller, the off-by-one ptr[2] access in a
+    # helper.  Detection depends on whether the helper was inlined before the
+    # analysis pass runs: -O0 keeps the call (silent), -O1 inlines it only
+    # after the pass ran (still silent, even though the final code is
+    # inlined), -O2 inlines before the pass (the access is reported).  Same
+    # source registered twice because the expected count differs per level.
+    add_cbw_test(inlining_gap_silent  tests/inlining_gap.c 0 OPTS O0 O1)
+    add_cbw_test(inlining_gap_reported tests/inlining_gap.c 1 OPTS O2)
+
     # Sanitizer regression: with -fsanitize=address,undefined the compiler
     # reshapes index handling (duplicated SSA index names, .UBSAN_CHECK_ADD
     # internal calls for signed arithmetic, address-computation statements
